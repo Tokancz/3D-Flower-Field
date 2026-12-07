@@ -23,6 +23,10 @@ function createRandom(seed: number) {
 const TRAIL_SIZE = 16
 const _rawVelocity = new THREE.Vector2()
 
+// Hodnoty pro atribut aBirth (kdy byla kytka zasazená, v sekundách uTime)
+const NOT_PLANTED = 1e6   // „v budoucnu“ → ještě nevyrostla
+const PLANTED_LONG_AGO = -1e6 // dávno vyrostlá (načtený postup) → žádná animace
+
 export class FlowerField {
     // Group = "složka" ve scéně, Experience přidá jen ji a nemusí vědět, kolik druhů máme
     group = new THREE.Group()
@@ -44,8 +48,17 @@ export class FlowerField {
     private flowerSize = 2
     // Pozice všech květů [x, y, z, x, y, z, ...] → podle nich létají včelky.
     // Float32Array místo pole Vector3: 15 000 objektů by zbytečně zabíralo paměť.
+    // Pořadí = „rank“: 0 je kytka na vršku, pak náhodně směrem od středu ven.
     private blooms = new Float32Array(0)
-    private bloomCount = 0
+    private totalCount = 0
+    // ── Hra ──
+    planted = 1                 // kolik kytek je zasazeno (prvních `planted` podle ranku)
+    private gameMode = false    // false = intro (včelky létají ke všem kytkám)
+    private time = 0            // poslední uTime → čas zasazení nové kytky
+    // rank → do kterého meshe (druhu) a na který slot kytka patří
+    private rankMesh = new Uint8Array(0)
+    private rankSlot = new Uint32Array(0)
+    private birth: THREE.InstancedBufferAttribute[] = []
 
     // ── Všechna "magická čísla" rozmístění na jednom místě → GUI je umí měnit ──
     settings = {
@@ -79,6 +92,8 @@ export class FlowerField {
         this.settings.count = count
         const flowerSize = this.flowerSize
         this.blooms = new Float32Array(count * 3)
+        this.rankMesh = new Uint8Array(count)
+        this.rankSlot = new Uint32Array(count)
 
         // Manager od Experience → ten pozná, kdy je VŠECHNO načtené, a spustí intro
         const textureLoader = new THREE.TextureLoader(loadingManager)
@@ -117,6 +132,9 @@ export class FlowerField {
                 uGrow: { value: 1 },
                 uGrowSpread: { value: 1.5 },
                 uGrowRadius: { value: HILL_RADIUS },
+                // Hra: 0 = intro (jen uGrow), 1 = zasazené kytky drží (aBirth)
+                uShowPlanted: { value: 0 },
+                uPlantDuration: { value: 0.9 },
             },
             // defines = konstanty vložené do shaderu jako `#define TRAIL_SIZE 16`.
             // Délka pole a cyklu v GLSL musí být známá předem, uniform na to nestačí.
@@ -130,6 +148,11 @@ export class FlowerField {
         // Kapacita `count` (víc se do meshe nevejde), skutečný počet nastaví scatter() přes mesh.count
         this.meshes = types.map((bloomRect) => {
             const geometry = createFlowerGeometry(flowerSize, bloomRect)
+            // Čas zasazení pro každou instanci (čte ho vertex shader)
+            const birth = new THREE.InstancedBufferAttribute(new Float32Array(count).fill(NOT_PLANTED), 1)
+            birth.setUsage(THREE.DynamicDrawUsage) // budeme přepisovat po jedné kytce
+            geometry.setAttribute('aBirth', birth)
+            this.birth.push(birth)
             const mesh = new THREE.InstancedMesh(geometry, this.material, count)
             this.group.add(mesh)
             return mesh
@@ -156,6 +179,12 @@ export class FlowerField {
 
         for (const mesh of this.meshes) mesh.count = 0 // vyprázdnit, budeme přičítat
 
+        // ── Hra: nejdřív vygenerovat všechny pozice, pak je seřadit od středu ven ──
+        // `order` = „náhodná vzdálenost“: skutečná vzdálenost + trocha náhody
+        // → kytky přibývají zhruba v kruhu, ale okraj kruhu je rozházený.
+        const xs = new Float32Array(S.count)
+        const zs = new Float32Array(S.count)
+        const order = new Float32Array(S.count)
         for (let i = 0; i < S.count; i++) {
             // ── 1) Pozice + řídnutí ke kraji (rejection sampling) ──
             // Vyber náhodné místo. Čím blíž kraji, tím větší šance, že ho zahodíme a zkusíme jiné.
@@ -178,6 +207,23 @@ export class FlowerField {
 
                 if (random() < edgeFalloff) break // přijato
             }
+            // První kytka hry roste přesně na vršku kopce
+            if (i === 0) x = z = 0
+            xs[i] = x
+            zs[i] = z
+            order[i] = i === 0 ? -1 : Math.hypot(x, z) / HILL_RADIUS + random() * 0.12
+        }
+
+        // Indexy seřazené podle `order` → ranks[0] = vršek, ranks[poslední] = okraj
+        const ranks = Array.from({ length: S.count }, (_, i) => i).sort((a, b) => order[a]! - order[b]!)
+
+        for (let rank = 0; rank < S.count; rank++) {
+            const i = ranks[rank]!
+            const x = xs[i]!
+            const z = zs[i]!
+            const r = Math.hypot(x, z)
+            const wobble = noise.noise(x * S.edgeNoiseFreq + 300, z * S.edgeNoiseFreq + 300) * S.edgeNoise
+            const edgeFalloff = smoothstep(1 - r / HILL_RADIUS + wobble, 0.0, S.edgeStart)
 
             // ── 2) Noise pro clustery velikosti ──
             const rawSize = noise.noise(x * S.sizeFreq, z * S.sizeFreq) * 0.5 + 0.5
@@ -198,9 +244,9 @@ export class FlowerField {
             matrix.compose(position, quaternion, scale)
 
             // Zapamatovat, kde je květ (vršek stonku × velikost kytky)
-            this.blooms[i * 3] = x
-            this.blooms[i * 3 + 1] = position.y + this.flowerSize * 0.97 * s
-            this.blooms[i * 3 + 2] = z
+            this.blooms[rank * 3] = x
+            this.blooms[rank * 3 + 1] = position.y + this.flowerSize * 0.97 * s
+            this.blooms[rank * 3 + 2] = z
 
             // ── 4) Třetí noise: který druh kytky tu roste? ──
             const typeNoise = noise.noise(x * S.typeFreq + 200, z * S.typeFreq + 200) * 0.5 + 0.5
@@ -210,6 +256,9 @@ export class FlowerField {
             const mesh = this.meshes[typeIndex]!
             const slot = mesh.count++ // vezmi další volné místo v tomhle meshi
             mesh.setMatrixAt(slot, matrix)
+            this.rankMesh[rank] = typeIndex
+            this.rankSlot[rank] = slot
+            this.birth[typeIndex]!.array[slot] = rank < this.planted ? PLANTED_LONG_AGO : NOT_PLANTED
 
             // ── 5) Druhý noise pro barvu: jiná frekvence + posun (+100) = jiný vzor ──
             const rawColor = noise.noise(x * S.colorFreq + 100, z * S.colorFreq + 100) * 0.5 + 0.5
@@ -222,7 +271,9 @@ export class FlowerField {
             mesh.setColorAt(slot, petalColor)
         }
 
-        this.bloomCount = S.count
+        this.totalCount = S.count
+        this.planted = Math.min(this.planted, S.count)
+        for (const birth of this.birth) birth.needsUpdate = true
 
         for (const mesh of this.meshes) {
             mesh.instanceMatrix.needsUpdate = true
@@ -298,13 +349,51 @@ export class FlowerField {
         this.material.uniforms.uGrow!.value = value
     }
 
+    // ── Hra ──
+
+    get total() {
+        return this.totalCount
+    }
+
+    // Konec intra: zasazené kytky od teď drží, včelky létají jen k nim.
+    // Nezasazené zmizí, až Intro stáhne `growth` zpátky na 0.
+    enterGame() {
+        this.gameMode = true
+        this.material.uniforms.uShowPlanted!.value = 1
+    }
+
+    // Nastaví postup bez animace (načtení uložené hry, reset, debug)
+    setPlanted(count: number) {
+        this.planted = THREE.MathUtils.clamp(Math.floor(count), 1, this.totalCount)
+        for (let rank = 0; rank < this.totalCount; rank++) {
+            this.birth[this.rankMesh[rank]!]!.array[this.rankSlot[rank]!] =
+                rank < this.planted ? PLANTED_LONG_AGO : NOT_PLANTED
+        }
+        for (const birth of this.birth) birth.needsUpdate = true
+    }
+
+    // Zasadí další kytku (vyroste s animací). Vrátí false, když je zahrada plná.
+    plant() {
+        if (this.planted >= this.totalCount) return false
+        const rank = this.planted++
+        const birth = this.birth[this.rankMesh[rank]!]!
+        const slot = this.rankSlot[rank]!
+        birth.array[slot] = this.time
+        // Poslat na GPU jen tenhle jeden float, ne celé pole
+        birth.addUpdateRange(slot, 1)
+        birth.needsUpdate = true
+        return true
+    }
+
     // Najde náhodný květ poblíž bodu `near` (pro včelky). Výsledek zapíše do `target`.
     // Zkusí pár náhodných kytek a vezme tu, která je nejblíž ideální vzdálenosti.
     // `avoid` (volitelné) = místo, kterému se vyhnout (kurzor) → kytky blízko něj dostanou horší skóre
     getBloomNear(near: THREE.Vector3, target: THREE.Vector3, idealDistance = 5, avoid?: THREE.Vector2) {
         let bestScore = Infinity
         for (let attempt = 0; attempt < 12; attempt++) {
-            const i = Math.floor(Math.random() * this.bloomCount) * 3
+            // Během intra všechny kytky, ve hře jen zasazené
+            const available = this.gameMode ? this.planted : this.totalCount
+            const i = Math.floor(Math.random() * available) * 3
             const dx = this.blooms[i]! - near.x
             const dz = this.blooms[i + 2]! - near.z
             let score = Math.abs(Math.hypot(dx, dz) - idealDistance)
@@ -341,6 +430,7 @@ export class FlowerField {
     update(elapsedTime: number, delta: number) {
         const u = this.material.uniforms
         u.uTime!.value = elapsedTime
+        this.time = elapsedTime
         // Čísla se do uniformy zkopírují, ne propojí → při změně mlhy (GUI) je musíme přepsat
         u.uFogNear!.value = this.fog.near
         u.uFogFar!.value = this.fog.far

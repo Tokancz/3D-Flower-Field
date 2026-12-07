@@ -11,6 +11,23 @@ import { createIntro } from './Intro'
 
 CameraControls.install({ THREE })
 
+// Kam se ukládá postup hry (přežije zavření prohlížeče)
+const SAVE_KEY = 'flower-oasis:planted'
+
+function loadPlanted() {
+    try {
+        return Number(localStorage.getItem(SAVE_KEY)) || 1
+    } catch {
+        return 1
+    }
+}
+
+export type ExperienceOptions = {
+    onTitle?: () => void
+    onReady?: () => void                                   // intro skončilo → hra běží
+    onPlantedChange?: (planted: number, total: number) => void
+}
+
 export class Experience {
     private renderer: THREE.WebGLRenderer
     private scene = new THREE.Scene()
@@ -35,11 +52,15 @@ export class Experience {
     private intro: Timeline
     private introStarted = false // textury načtené, intro běží
     private introPlaying = true
+    // Klik vs. tažení: kde a kdy bylo tlačítko stisknuté
+    private pressX = 0
+    private pressY = 0
+    private pressTime = 0
 
     constructor(
         private container: HTMLElement,
         // Callbacky ven z 3D světa → Vue (třeba „teď ukaž nadpis“)
-        private options: { onTitle?: () => void } = {},
+        private options: ExperienceOptions = {},
     ) {
         // Renderer
         this.renderer = new THREE.WebGLRenderer({ antialias: true })
@@ -80,6 +101,9 @@ export class Experience {
 
         this.flowerField = new FlowerField(15000, fog, loadingManager)
         this.scene.add(this.flowerField.group)
+        // Uložený postup (nebo 1 kytka na vršku při prvním spuštění)
+        this.flowerField.setPlanted(loadPlanted())
+        this.emitPlanted()
 
         // Včelky potřebují kytky (kam létat) a pozadí (do čeho bledne trail)
         this.bees = new Bees(10, this.flowerField, bg, loadingManager)
@@ -93,6 +117,10 @@ export class Experience {
             this.flowerField.setupGui(this.gui)
             this.bees.setupGui(this.gui)
             this.dust.setupGui(this.gui)
+            const game = this.gui.addFolder('Hra')
+            game.add({ plant100: () => this.plantMany(100) }, 'plant100').name('+100 kytek')
+            game.add({ plant1000: () => this.plantMany(1000) }, 'plant1000').name('+1000 kytek')
+            game.add({ reset: () => this.setPlanted(1) }, 'reset').name('reset postupu')
             this.gui.add(fog, 'near', 0, 100, 1).name('mlha od')
             this.gui.add(fog, 'far', 0, 150, 1).name('mlha do')
         }
@@ -109,8 +137,11 @@ export class Experience {
                 // Při přeskočení (complete) radši znovu: show() i nadpis jsou bezpečné volat 2×
                 this.bees.show()
                 this.options.onTitle?.()
+                this.flowerField.enterGame()
+                this.flowerField.growth = 0
                 this.introPlaying = false
                 this.controls.enabled = true
+                this.options.onReady?.()
             },
         })
 
@@ -124,7 +155,8 @@ export class Experience {
         window.addEventListener('keyup', this.onKeyUp)
         this.renderer.domElement.addEventListener('pointermove', this.onPointerMove)
         this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeave)
-        this.renderer.domElement.addEventListener('pointerdown', this.skipIntro)
+        this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
+        this.renderer.domElement.addEventListener('pointerup', this.onPointerUp)
 
         // Render loop
         this.renderer.setAnimationLoop(this.tick)
@@ -138,8 +170,58 @@ export class Experience {
     }
 
     private onKeyDown = (e: KeyboardEvent) => {
+        // Mezerník = zasadit (klávesnicí taky). Během intra ho skipIntro „sní“.
+        // (na fokusovaném tlačítku mezerník patří tlačítku)
+        if (e.code === 'Space' && !this.introPlaying && !(e.target instanceof HTMLButtonElement)) {
+            e.preventDefault()
+            this.plant()
+        }
         this.skipIntro()
         this.keys.add(e.code)
+    }
+
+    private onPointerDown = (e: PointerEvent) => {
+        this.pressX = e.clientX
+        this.pressY = e.clientY
+        this.pressTime = performance.now()
+        this.skipIntro()
+    }
+
+    // Krátký klik levým tlačítkem bez pohybu = zasadit. Tažení = otáčení kamery → nic.
+    private onPointerUp = (e: PointerEvent) => {
+        if (this.introPlaying || e.button !== 0) return
+        const moved = Math.hypot(e.clientX - this.pressX, e.clientY - this.pressY)
+        const held = performance.now() - this.pressTime
+        if (moved < 6 && held < 400) this.plant()
+    }
+
+    // ── Hra ──
+
+    private plant() {
+        if (this.flowerField.plant()) this.save()
+    }
+
+    private plantMany(count: number) {
+        for (let i = 0; i < count; i++) this.flowerField.plant()
+        this.save()
+    }
+
+    private setPlanted(count: number) {
+        this.flowerField.setPlanted(count)
+        this.save()
+    }
+
+    private save() {
+        try {
+            localStorage.setItem(SAVE_KEY, String(this.flowerField.planted))
+        } catch {
+            // Soukromý režim / zakázané úložiště → hraje se dál, jen bez uložení
+        }
+        this.emitPlanted()
+    }
+
+    private emitPlanted() {
+        this.options.onPlantedChange?.(this.flowerField.planted, this.flowerField.total)
     }
 
     // Klik nebo klávesa během intra → přeskočit na konec (netrpěliví uživatelé 🙂)
@@ -211,7 +293,8 @@ export class Experience {
         this.dust.dispose()
         this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove)
         this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeave)
-        this.renderer.domElement.removeEventListener('pointerdown', this.skipIntro)
+        this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
+        this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp)
         this.intro.cancel()
 
         // Uvolnit paměť GPU

@@ -20,6 +20,8 @@ type IntroTargets = {
 //                 2200 ● nadpis
 //                    2500 ── prach se objeví ── 5000
 //                       3000 ● včelky přiletí
+//                                  5000 ── pole zvadne od kraje ── 7000
+//                                       (zůstanou jen zasazené kytky = postup hráče)
 export function createIntro(t: IntroTargets): Timeline {
     const { controls, flowerField, dust, bees } = t
 
@@ -59,6 +61,9 @@ export function createIntro(t: IntroTargets): Timeline {
         .call(t.onTitle, 2200)
         .add(dust, { fade: 1, duration: 2500 }, 2500)
         .call(() => bees.show(), 3000)
+        // Hra: zasazené kytky od teď drží, ostatní zvadnou (vlna od kraje zpátky k vršku)
+        .call(() => flowerField.enterGame(), 5000)
+        .add(flowerField, { growth: 0, duration: 2000, ease: 'inSine' }, 5000)
 
     return timeline
 }

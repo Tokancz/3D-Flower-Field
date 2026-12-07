@@ -8,6 +8,10 @@ uniform float uGrowSpread;    // jak moc je růst rozložený od středu k okraj
 uniform float uGrowRadius;    // poloměr kopce (pro přepočet vzdálenosti na 0–1)
 uniform float uWindStrength;  // jak moc se kývá (v metrech)
 uniform float uWindSpeed;     // jak rychle se kývá
+uniform float uShowPlanted;   // hra: 0 = intro (jen uGrow), 1 = zasazené kytky drží
+uniform float uPlantDuration; // jak dlouho (s) roste nově zasazená kytka
+
+attribute float aBirth;       // kdy byla TAHLE kytka zasazená (uTime); obrovské číslo = ještě ne
 
 // Stopa myši. TRAIL_SIZE doplní TypeScript přes `defines` (musí být konstanta kvůli cyklu)
 uniform vec4 uTrail[TRAIL_SIZE];
@@ -36,6 +40,11 @@ void main() {
   // vršek kopce první, okraj poslední → vlna růstu od středu ven.
   float distFromCenter = length(flowerOrigin.xz) / uGrowRadius + flowerRandom * 0.15;
   float grow = clamp(uGrow * (1.0 + uGrowSpread) - distFromCenter * uGrowSpread, 0.0, 1.0);
+
+  // ── Hra: zasazená kytka roste od chvíle zasazení ──
+  // max() → po intru uGrow klesne na 0 (pole „zvadne“ od kraje), ale zasazené zůstanou
+  float planted = clamp((uTime - aBirth) / uPlantDuration, 0.0, 1.0) * uShowPlanted;
+  grow = max(grow, planted);
   // "Back out" easing: kytka trochu přeroste a pak se usadí → pružný, živý dojem
   float g1 = grow - 1.0;
   grow = 1.0 + 2.70158 * g1 * g1 * g1 + 1.70158 * g1 * g1;
