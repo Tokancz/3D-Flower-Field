@@ -138,6 +138,15 @@ class Pollen {
         }
     }
 
+    // Reset: zahodit padající zrnka (jinak by po resetu ještě zasadila kytku)
+    clear() {
+        for (const g of this.grains) {
+            this.group.remove(g.sprite)
+            this.pool.push(g.sprite)
+        }
+        this.grains = []
+    }
+
     dispose() {
         this.material.map?.dispose()
         this.material.dispose()
@@ -483,6 +492,17 @@ export class Bees {
             start.set(Math.cos(angle) * 22, THREE.MathUtils.randFloat(5, 9), Math.sin(angle) * 22)
             this.addBee(start)
         }
+    }
+
+    // Reset postupu: všechny včelky pryč (a s nimi rande i pyl ve vzduchu)
+    clear() {
+        for (const bee of this.bees) {
+            this.group.remove(bee.sprite, bee.trail, bee.pollenBall)
+            bee.dispose()
+        }
+        this.bees = []
+        this.love = null
+        this.pollen.clear()
     }
 
     get count() {
