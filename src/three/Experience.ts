@@ -22,10 +22,13 @@ function loadPlanted() {
     }
 }
 
+export type PlantSource = 'click' | 'bee' | 'other'
+
 export type ExperienceOptions = {
     onTitle?: () => void
     onReady?: () => void                                   // intro skončilo → hra běží
-    onPlantedChange?: (planted: number, total: number) => void
+    // source: kdo kytku zasadil → UI ukáže „+1“ jinak pro klik a pro včelku
+    onPlantedChange?: (planted: number, total: number, source: PlantSource) => void
 }
 
 export class Experience {
@@ -103,11 +106,15 @@ export class Experience {
         this.scene.add(this.flowerField.group)
         // Uložený postup (nebo 1 kytka na vršku při prvním spuštění)
         this.flowerField.setPlanted(loadPlanted())
-        this.emitPlanted()
+        this.emitPlanted('other')
 
         // Včelky potřebují kytky (kam létat) a pozadí (do čeho bledne trail)
         this.bees = new Bees(10, this.flowerField, bg, loadingManager)
         this.scene.add(this.bees.group)
+        // Pyl od včelky dopadl na zem → tam vyroste kytka (AFK sázení)
+        this.bees.onPollinate = (rank) => {
+            if (this.flowerField.plantRank(rank)) this.save('bee')
+        }
 
         this.dust = new Dust(600, fog)
         this.scene.add(this.dust.points)
@@ -198,7 +205,7 @@ export class Experience {
     // ── Hra ──
 
     private plant() {
-        if (this.flowerField.plant()) this.save()
+        if (this.flowerField.plant()) this.save('click')
     }
 
     private plantMany(count: number) {
@@ -211,17 +218,17 @@ export class Experience {
         this.save()
     }
 
-    private save() {
+    private save(source: PlantSource = 'other') {
         try {
             localStorage.setItem(SAVE_KEY, String(this.flowerField.planted))
         } catch {
             // Soukromý režim / zakázané úložiště → hraje se dál, jen bez uložení
         }
-        this.emitPlanted()
+        this.emitPlanted(source)
     }
 
-    private emitPlanted() {
-        this.options.onPlantedChange?.(this.flowerField.planted, this.flowerField.total)
+    private emitPlanted(source: PlantSource) {
+        this.options.onPlantedChange?.(this.flowerField.planted, this.flowerField.total, source)
     }
 
     // Klik nebo klávesa během intra → přeskočit na konec (netrpěliví uživatelé 🙂)

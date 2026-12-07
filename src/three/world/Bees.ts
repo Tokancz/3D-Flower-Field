@@ -4,6 +4,7 @@ import { Line2 } from 'three/addons/lines/Line2.js'
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js'
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js'
 import type { FlowerField } from './FlowerField'
+import { getHillHeight } from './Hill'
 
 // Sdílené nastavení všech včelek (GUI ho mění, včelky si ho čtou každý snímek)
 const settings = {
@@ -22,6 +23,9 @@ const settings = {
     fleeDistance: 12,    // jak daleko uletí
     panicBoost: 2.5,     // kolikrát rychleji letí v panice
     panicDuration: 2.5,  // za jak dlouho (s) panika opadne
+    // AFK sázení: po opylení včelka občas odnese pyl na volné místo a tam ho upustí
+    seedChance: 0.25,    // šance (0–1), že po opylení poletí sázet
+    pollenFall: 1.4,     // rychlost pádu zrnka (jednotky/s)
     // Trail
     trailLife: 2.5,      // jak dlouho (s) trail zůstává
     trailSpacing: 0.08,  // vzdálenost mezi body trailu
@@ -44,9 +48,96 @@ const _mixed = new THREE.Color()
 
 type TrailPoint = { x: number; y: number; z: number; time: number; distance: number }
 
+// Malá žlutá tečka (kreslená do canvasu) → textura pro zrnka pylu
+function createPollenTexture() {
+    const size = 32
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = size
+    const ctx = canvas.getContext('2d')!
+    const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
+    gradient.addColorStop(0, '#fff6c2')
+    gradient.addColorStop(0.45, '#ffd23f')
+    gradient.addColorStop(1, 'rgba(255, 196, 0, 0)')
+    ctx.fillStyle = gradient
+    ctx.fillRect(0, 0, size, size)
+    const texture = new THREE.CanvasTexture(canvas)
+    texture.colorSpace = THREE.SRGBColorSpace
+    return texture
+}
+
+type Grain = {
+    sprite: THREE.Sprite
+    velocity: THREE.Vector3
+    rank: number    // kam se má zasadit kytka (-1 = jen ozdobné zrnko)
+    phase: number
+}
+
+// Padající pyl: zrnka padají jako pírko, a když hlavní zrnko dopadne na zem, vyroste kytka
+class Pollen {
+    group = new THREE.Group()
+    material: THREE.SpriteMaterial
+    private grains: Grain[] = []
+    private pool: THREE.Sprite[] = [] // sprity, co už dopadly → znovu použít, ne vytvářet nové
+
+    constructor(private onLand: (rank: number) => void) {
+        this.material = new THREE.SpriteMaterial({
+            map: createPollenTexture(),
+            transparent: true,
+            depthWrite: false,
+        })
+    }
+
+    // Upustit pyl z pozice včelky: jedno „sázecí“ zrnko + pár ozdobných
+    drop(from: THREE.Vector3, rank: number) {
+        for (let i = 0; i < 4; i++) {
+            const sprite = this.pool.pop() ?? new THREE.Sprite(this.material)
+            sprite.position.copy(from)
+            sprite.position.y -= 0.1
+            const size = i === 0 ? 0.12 : THREE.MathUtils.randFloat(0.05, 0.09)
+            sprite.scale.set(size, size, 1)
+            this.group.add(sprite)
+            this.grains.push({
+                sprite,
+                velocity: new THREE.Vector3(
+                    THREE.MathUtils.randFloatSpread(i === 0 ? 0 : 0.5),
+                    -settings.pollenFall * (i === 0 ? 1 : THREE.MathUtils.randFloat(0.6, 1)),
+                    THREE.MathUtils.randFloatSpread(i === 0 ? 0 : 0.5),
+                ),
+                rank: i === 0 ? rank : -1,
+                phase: Math.random() * 10,
+            })
+        }
+    }
+
+    update(time: number, delta: number) {
+        for (let i = this.grains.length - 1; i >= 0; i--) {
+            const g = this.grains[i]!
+            const p = g.sprite.position
+            p.addScaledVector(g.velocity, delta)
+            // Jemné kývání do stran jako padající pírko (hlavní zrnko jen málo → dopadne, kam má)
+            const sway = g.rank >= 0 ? 0.05 : 0.25
+            p.x += Math.sin(time * 4 + g.phase) * sway * delta
+            p.z += Math.cos(time * 3 + g.phase) * sway * delta
+
+            if (p.y > getHillHeight(p.x, p.z)) continue
+            // Dopad
+            if (g.rank >= 0) this.onLand(g.rank)
+            this.group.remove(g.sprite)
+            this.pool.push(g.sprite)
+            this.grains.splice(i, 1)
+        }
+    }
+
+    dispose() {
+        this.material.map?.dispose()
+        this.material.dispose()
+    }
+}
+
 class Bee {
     sprite: THREE.Sprite
     trail: Line2
+    pollenBall: THREE.Sprite // kulička pylu pod včelkou, když nese pyl
     private material: THREE.SpriteMaterial
     private trailMaterial: LineMaterial
 
@@ -59,6 +150,7 @@ class Bee {
     private facing = -1                    // -1 = kouká doleva (jako obrázek), +1 = doprava
     private tilt = 0
     private panic = 0                      // 1 = právě se lekla, postupně klesá k 0
+    private seedRank = -1                  // nese pyl na tohle místo (-1 = nenese)
 
     // Trail = historie pozic. "distance" = ujetá vzdálenost v tom bodě (tachometr)
     private trailPoints: TrailPoint[] = []
@@ -69,7 +161,11 @@ class Bee {
         private flowers: FlowerField,
         start: THREE.Vector3,
         private background: THREE.Color, // trail do ní bledne
+        private pollen: Pollen,
     ) {
+        this.pollenBall = new THREE.Sprite(pollen.material)
+        this.pollenBall.scale.setScalar(0.1)
+        this.pollenBall.visible = false
         // Každá včelka vlastní kopii materiálu → vlastní rotace (naklánění).
         this.material = baseMaterial.clone()
         // Vlastní kopie textur → každá včelka se může zrcadlit sama.
@@ -130,7 +226,14 @@ class Bee {
 
             if (distance < 0.3) {
                 this.state = 'hover'
-                this.hoverTimer = THREE.MathUtils.randFloat(S.hoverMin, S.hoverMax)
+                if (this.seedRank >= 0) {
+                    // Doletěla na volné místo → upustit pyl, chvilku počkat a letět dál
+                    this.pollen.drop(this.position, this.seedRank)
+                    this.seedRank = -1
+                    this.hoverTimer = THREE.MathUtils.randFloat(0.6, 1.2)
+                } else {
+                    this.hoverTimer = THREE.MathUtils.randFloat(S.hoverMin, S.hoverMax)
+                }
             }
         } else {
             // Opylování: zabrzdit a jemně kroužit nad květem
@@ -144,7 +247,11 @@ class Bee {
 
             this.hoverTimer -= delta
             if (this.hoverTimer <= 0) {
-                this.flowers.getBloomNear(this.position, this.target, S.flightDistance)
+                // Po opylení občas odnést pyl na volné místo (AFK sázení)
+                if (Math.random() < S.seedChance) {
+                    this.seedRank = this.flowers.reserveSeedSpot(this.position, this.target)
+                }
+                if (this.seedRank < 0) this.flowers.getBloomNear(this.position, this.target, S.flightDistance)
                 this.state = 'fly'
             }
         }
@@ -184,6 +291,13 @@ class Bee {
         this.tilt += (wantedTilt - this.tilt) * smooth(6)
         this.material.rotation = this.tilt
 
+        // Kulička pylu visí pod včelkou
+        this.pollenBall.visible = this.seedRank >= 0
+        if (this.pollenBall.visible) {
+            this.pollenBall.position.copy(this.sprite.position)
+            this.pollenBall.position.y -= S.size * 0.3
+        }
+
         this.updateTrail(time)
     }
 
@@ -191,6 +305,11 @@ class Bee {
         const S = settings
         this.panic = 1
         this.state = 'fly'
+        // Polekaná včelka pyl nedonese → místo uvolnit
+        if (this.seedRank >= 0) {
+            this.flowers.releaseSeedSpot(this.seedRank)
+            this.seedRank = -1
+        }
 
         // Nový cíl daleko, pokud možno na opačné straně než kurzor
         this.flowers.getBloomNear(this.position, this.target, S.fleeDistance, mouse)
@@ -275,6 +394,9 @@ export class Bees {
     group = new THREE.Group()
     private bees: Bee[] = []
     private baseMaterial: THREE.SpriteMaterial
+    private pollen: Pollen
+    // Experience sem dá, co se má stát, když pyl dopadne (zasadit kytku + uložit)
+    onPollinate: (rank: number) => void = () => {}
 
     private shown = false
 
@@ -293,14 +415,17 @@ export class Bees {
             alphaTest: 0.5, // jako u kytek: průhledné pixely zahodit, ostré okraje
         })
 
+        this.pollen = new Pollen((rank) => this.onPollinate(rank))
+        this.group.add(this.pollen.group)
+
         const start = new THREE.Vector3()
         for (let i = 0; i < count; i++) {
             // Start vysoko za okrajem kopce → po show() včelky přiletí "zvenku"
             const angle = Math.random() * Math.PI * 2
             start.set(Math.cos(angle) * 22, THREE.MathUtils.randFloat(5, 9), Math.sin(angle) * 22)
-            const bee = new Bee(this.baseMaterial, flowers, start, background)
+            const bee = new Bee(this.baseMaterial, flowers, start, background, this.pollen)
             this.bees.push(bee)
-            this.group.add(bee.sprite, bee.trail)
+            this.group.add(bee.sprite, bee.trail, bee.pollenBall)
         }
     }
 
@@ -317,6 +442,7 @@ export class Bees {
         // Kde myš hrabe – zjistit JEDNOU za snímek, ne pro každou včelku zvlášť
         const brush = this.flowers.getMouseBrush(_mouse)
         for (const bee of this.bees) bee.update(time, dt, camera, _mouse, brush)
+        this.pollen.update(time, dt)
     }
 
     setupGui(gui: GUI) {
@@ -329,6 +455,9 @@ export class Bees {
         folder.add(settings, 'flightDistance', 1, 15, 0.5).name('vzdálenost letu')
         folder.add(settings, 'hoverMin', 0, 5, 0.1).name('opylování min (s)')
         folder.add(settings, 'hoverMax', 0, 10, 0.1).name('opylování max (s)')
+
+        folder.add(settings, 'seedChance', 0, 1, 0.01).name('šance sázet (AFK)')
+        folder.add(settings, 'pollenFall', 0.2, 5, 0.1).name('pád pylu')
 
         const scare = folder.addFolder('Polekání')
         scare.add(settings, 'scareRadius', 0.5, 6, 0.1).name('dosah myši')
@@ -348,6 +477,7 @@ export class Bees {
 
     dispose() {
         this.bees.forEach((b) => b.dispose())
+        this.pollen.dispose()
         this.baseMaterial.map?.dispose()
         this.baseMaterial.alphaMap?.dispose()
         this.baseMaterial.dispose()

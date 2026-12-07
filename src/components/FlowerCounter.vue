@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, useTemplateRef, onBeforeUnmount } from 'vue'
 import { animate, type JSAnimation } from 'animejs'
+import type { PlantSource } from '@/three/Experience'
 
 // Počítadlo kytek: kolik mám, kolik se vejde na kopec, a ukazatel postupu
 const props = defineProps<{
   visible: boolean // až po intru
   planted: number
   total: number
+  source: PlantSource // kdo zasadil poslední kytku
 }>()
 
 const format = new Intl.NumberFormat('cs-CZ')
@@ -31,7 +33,7 @@ const full = computed(() => props.total > 0 && props.planted >= props.total)
 const hasPlanted = ref(false)
 
 // „+1“, které vyletí nad číslo. Každé má vlastní id → Vue je umí přidávat/odebírat
-const pops = ref<{ id: number; x: number }[]>([])
+const pops = ref<{ id: number; x: number; bee: boolean }[]>([])
 let popId = 0
 
 const count = useTemplateRef<HTMLSpanElement>('count')
@@ -42,9 +44,10 @@ watch(
   (now, before) => {
     // Jen přírůstek po intru (ne načtení uložené hry, ne reset)
     if (!props.visible || now !== before + 1) return
-    hasPlanted.value = true
+    const bee = props.source === 'bee'
+    if (!bee) hasPlanted.value = true // nápověda zmizí jen po vlastním kliku
 
-    pops.value.push({ id: popId++, x: Math.random() * 40 - 20 })
+    pops.value.push({ id: popId++, x: Math.random() * 40 - 20, bee })
 
     // Číslo krátce „poskočí“
     if (count.value) {
@@ -70,10 +73,11 @@ onBeforeUnmount(() => bump?.revert())
           v-for="p in pops"
           :key="p.id"
           class="pop"
+          :class="{ bee: p.bee }"
           :style="{ '--x': `${p.x}px` }"
           aria-hidden="true"
           @animationend="removePop(p.id)"
-          >+1</span
+          >{{ p.bee ? '+1 🐝' : '+1' }}</span
         >
       </span>
       <span class="label">{{ label }}</span>
@@ -204,6 +208,13 @@ onBeforeUnmount(() => bump?.revert())
   color: #4dacff;
   pointer-events: none;
   animation: pop 0.9s ease-out forwards;
+}
+
+/* Kytka od včelky: medově žlutá a pomalejší */
+.pop.bee {
+  color: #e0a800;
+  font-size: 0.95rem;
+  animation-duration: 1.3s;
 }
 
 @keyframes pop {

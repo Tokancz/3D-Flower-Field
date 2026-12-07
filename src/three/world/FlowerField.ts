@@ -27,6 +27,11 @@ const _rawVelocity = new THREE.Vector2()
 const NOT_PLANTED = 1e6   // „v budoucnu“ → ještě nevyrostla
 const PLANTED_LONG_AGO = -1e6 // dávno vyrostlá (načtený postup) → žádná animace
 
+// Stav jednoho místa na kopci (podle ranku)
+const FREE = 0
+const PLANTED = 1
+const RESERVED = 2 // včelka k němu nese pyl → klik ho přeskočí
+
 export class FlowerField {
     // Group = "složka" ve scéně, Experience přidá jen ji a nemusí vědět, kolik druhů máme
     group = new THREE.Group()
@@ -52,7 +57,12 @@ export class FlowerField {
     private blooms = new Float32Array(0)
     private totalCount = 0
     // ── Hra ──
-    planted = 1                 // kolik kytek je zasazeno (prvních `planted` podle ranku)
+    planted = 1                 // kolik kytek je zasazeno
+    // Klik sází nejbližší volné místo ke středu, včelky kamkoli k okraji zahrady
+    // → zasazené kytky nemusí jít popořadě. Proto stav pro každé místo + seznam zasazených.
+    private spot = new Uint8Array(0)        // FREE / PLANTED / RESERVED pro každý rank
+    private plantedList = new Uint32Array(0) // ranky zasazených (pro včelky: kam létat)
+    private cursor = 0                       // nejmenší rank, který ještě není zasazený
     private gameMode = false    // false = intro (včelky létají ke všem kytkám)
     private time = 0            // poslední uTime → čas zasazení nové kytky
     // rank → do kterého meshe (druhu) a na který slot kytka patří
@@ -94,6 +104,8 @@ export class FlowerField {
         this.blooms = new Float32Array(count * 3)
         this.rankMesh = new Uint8Array(count)
         this.rankSlot = new Uint32Array(count)
+        this.spot = new Uint8Array(count)
+        this.plantedList = new Uint32Array(count)
 
         // Manager od Experience → ten pozná, kdy je VŠECHNO načtené, a spustí intro
         const textureLoader = new THREE.TextureLoader(loadingManager)
@@ -258,7 +270,6 @@ export class FlowerField {
             mesh.setMatrixAt(slot, matrix)
             this.rankMesh[rank] = typeIndex
             this.rankSlot[rank] = slot
-            this.birth[typeIndex]!.array[slot] = rank < this.planted ? PLANTED_LONG_AGO : NOT_PLANTED
 
             // ── 5) Druhý noise pro barvu: jiná frekvence + posun (+100) = jiný vzor ──
             const rawColor = noise.noise(x * S.colorFreq + 100, z * S.colorFreq + 100) * 0.5 + 0.5
@@ -272,8 +283,8 @@ export class FlowerField {
         }
 
         this.totalCount = S.count
-        this.planted = Math.min(this.planted, S.count)
-        for (const birth of this.birth) birth.needsUpdate = true
+        // Ranky se přeskládaly → postup znovu jako „prvních N od středu“
+        this.setPlanted(this.planted)
 
         for (const mesh of this.meshes) {
             mesh.instanceMatrix.needsUpdate = true
@@ -363,19 +374,40 @@ export class FlowerField {
     }
 
     // Nastaví postup bez animace (načtení uložené hry, reset, debug)
+    // (uloží se jen počet → po načtení jsou zasazené prvních N od středu, nevadí to)
     setPlanted(count: number) {
         this.planted = THREE.MathUtils.clamp(Math.floor(count), 1, this.totalCount)
         for (let rank = 0; rank < this.totalCount; rank++) {
-            this.birth[this.rankMesh[rank]!]!.array[this.rankSlot[rank]!] =
-                rank < this.planted ? PLANTED_LONG_AGO : NOT_PLANTED
+            const isPlanted = rank < this.planted
+            this.spot[rank] = isPlanted ? PLANTED : FREE
+            if (isPlanted) this.plantedList[rank] = rank
+            this.birth[this.rankMesh[rank]!]!.array[this.rankSlot[rank]!] = isPlanted ? PLANTED_LONG_AGO : NOT_PLANTED
         }
+        this.cursor = this.planted
         for (const birth of this.birth) birth.needsUpdate = true
     }
 
-    // Zasadí další kytku (vyroste s animací). Vrátí false, když je zahrada plná.
+    get isFull() {
+        return this.planted >= this.totalCount
+    }
+
+    // Klik: zasadí nejbližší volné místo ke středu (vyroste s animací).
+    // Vrátí false, když je zahrada plná.
     plant() {
-        if (this.planted >= this.totalCount) return false
-        const rank = this.planted++
+        const rank = this.findFree(this.cursor)
+        if (rank < 0) return false
+        this.plantRank(rank)
+        return true
+    }
+
+    // Zasadí kytku na konkrétní místo (tam, kam dopadl pyl od včelky)
+    plantRank(rank: number) {
+        // Místo mezitím zabral někdo jiný (reset postupu…) → zasadit aspoň jinde
+        if (this.spot[rank] === PLANTED) return this.plant()
+        this.spot[rank] = PLANTED
+        this.plantedList[this.planted++] = rank
+        while (this.cursor < this.totalCount && this.spot[this.cursor] === PLANTED) this.cursor++
+
         const birth = this.birth[this.rankMesh[rank]!]!
         const slot = this.rankSlot[rank]!
         birth.array[slot] = this.time
@@ -385,6 +417,48 @@ export class FlowerField {
         return true
     }
 
+    // První volné (ani zasazené, ani zamluvené) místo od `from`; -1 = žádné
+    private findFree(from: number) {
+        for (let rank = from; rank < this.totalCount; rank++) {
+            if (this.spot[rank] === FREE) return rank
+        }
+        // Zbylá místa si zamluvily včelky → klik vezme i zamluvené (včelka pak zasadí jinde)
+        for (let rank = from; rank < this.totalCount; rank++) {
+            if (this.spot[rank] !== PLANTED) return rank
+        }
+        return -1
+    }
+
+    // Včelka chce zasadit: najde volné místo u okraje zahrady (náhodně, ale spíš blízko `near`),
+    // zamluví ho a pozici květu zapíše do `target`. Vrátí rank, nebo -1 (plno / intro).
+    reserveSeedSpot(near: THREE.Vector3, target: THREE.Vector3) {
+        if (!this.gameMode || this.isFull) return -1
+        // „Okraj“ = prvních pár volných míst za kurzorem; s velikostí zahrady se rozšiřuje
+        const spread = Math.round(THREE.MathUtils.clamp(8 + this.planted * 0.08, 8, 400))
+        let best = -1
+        let bestDistance = Infinity
+        for (let attempt = 0; attempt < 6; attempt++) {
+            const rank = this.findFree(this.cursor + Math.floor(Math.random() * spread))
+            if (rank < 0 || this.spot[rank] !== FREE) continue
+            const d = Math.hypot(this.blooms[rank * 3]! - near.x, this.blooms[rank * 3 + 2]! - near.z)
+            if (d < bestDistance) {
+                bestDistance = d
+                best = rank
+            }
+        }
+        if (best < 0) best = this.findFree(this.cursor)
+        if (best < 0 || this.spot[best] !== FREE) return -1
+
+        this.spot[best] = RESERVED
+        target.set(this.blooms[best * 3]!, this.blooms[best * 3 + 1]!, this.blooms[best * 3 + 2]!)
+        return best
+    }
+
+    // Včelka to vzdala (polekala se) → místo zase volné
+    releaseSeedSpot(rank: number) {
+        if (this.spot[rank] === RESERVED) this.spot[rank] = FREE
+    }
+
     // Najde náhodný květ poblíž bodu `near` (pro včelky). Výsledek zapíše do `target`.
     // Zkusí pár náhodných kytek a vezme tu, která je nejblíž ideální vzdálenosti.
     // `avoid` (volitelné) = místo, kterému se vyhnout (kurzor) → kytky blízko něj dostanou horší skóre
@@ -392,8 +466,9 @@ export class FlowerField {
         let bestScore = Infinity
         for (let attempt = 0; attempt < 12; attempt++) {
             // Během intra všechny kytky, ve hře jen zasazené
-            const available = this.gameMode ? this.planted : this.totalCount
-            const i = Math.floor(Math.random() * available) * 3
+            const i = this.gameMode
+                ? this.plantedList[Math.floor(Math.random() * this.planted)]! * 3
+                : Math.floor(Math.random() * this.totalCount) * 3
             const dx = this.blooms[i]! - near.x
             const dz = this.blooms[i + 2]! - near.z
             let score = Math.abs(Math.hypot(dx, dz) - idealDistance)
