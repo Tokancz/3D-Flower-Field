@@ -146,8 +146,8 @@ export class Experience {
             const game = this.gui.addFolder('Hra')
             game.add({ plant100: () => this.plantMany(100) }, 'plant100').name('+100 kytek')
             game.add({ plant1000: () => this.plantMany(1000) }, 'plant1000').name('+1000 kytek')
-            game.add({ away: () => this.catchUp(3600) }, 'away').name('⏩ dopočet 1 h')
-            game.add({ reset: () => this.resetProgress() }, 'reset').name('🔄 reset progressu')
+            game.add({ away: () => this.catchUp(3600) }, 'away').name('dopočet 1 h')
+            game.add({ reset: () => this.resetProgress() }, 'reset').name('reset progressu')
             game.add({ reset: () => this.resetGame() }, 'reset').name('reset hry (reload)')
             this.gui.add(fog, 'near', 0, 100, 1).name('mlha od')
             this.gui.add(fog, 'far', 0, 150, 1).name('mlha do')
@@ -337,7 +337,7 @@ export class Experience {
         this.options.onPlantedChange?.(this.flowerField.planted, this.flowerField.total, source)
     }
 
-    // Klik nebo klávesa během intra → přeskočit na konec (netrpěliví uživatelé 🙂)
+    // Klik nebo klávesa během intra → přeskočit na konec (netrpěliví uživatelé)
     private skipIntro = () => {
         // Jen když už běží – během načítání není co přeskakovat
         if (this.introStarted && this.introPlaying) this.intro.complete()

@@ -30,15 +30,15 @@ function onEvent(e: GameEvent) {
   let text = ''
   if (e.type === 'away') {
     const parts = [
-      `Mezitím ${plural(e.flowers, 'vyrostla', 'vyrostly', 'vyrostlo')} ${numberFormat.format(e.flowers)} ${plural(e.flowers, 'kytka', 'kytky', 'kytek')} 🌼`,
+      `Mezitím ${plural(e.flowers, 'vyrostla', 'vyrostly', 'vyrostlo')} ${numberFormat.format(e.flowers)} ${plural(e.flowers, 'kytka', 'kytky', 'kytek')}`,
     ]
     if (e.bees > 0) {
       parts.push(`${plural(e.bees, 'přibyla', 'přibyly', 'přibylo')} ${e.bees} ${plural(e.bees, 'včelka', 'včelky', 'včelek')}`)
     }
     text = parts.join(' a ')
-  } else if (e.type === 'firstBee') text = 'Přiletěla první včelka! 🐝 Sama ti bude sázet kytky.'
-  else if (e.type === 'secondBee') text = 'Přiletěla druhá včelka! Teď se můžou množit 💕'
-  else text = `Narodila se nová včelka! 🐝 Už jich je ${e.bees}.`
+  } else if (e.type === 'firstBee') text = 'Přiletěla první včelka! Sama ti bude sázet kytky.'
+  else if (e.type === 'secondBee') text = 'Přiletěla druhá včelka! Teď se můžou množit.'
+  else text = `Narodila se nová včelka! Už jich je ${e.bees}.`
   toast.value?.show(text)
 }
 </script>

@@ -344,7 +344,7 @@ export class FlowerField {
         color.add(S, 'saturation', 0, 1, 0.01).name('sytost').onFinishChange(rescatter)
 
         // Tlačítko: když přidáš funkci, lil-gui z ní udělá button
-        folder.add({ log: () => console.log(JSON.stringify(S, null, 2)) }, 'log').name('📋 vypsat nastavení')
+        folder.add({ log: () => console.log(JSON.stringify(S, null, 2)) }, 'log').name('vypsat nastavení')
 
         // Detailní složky zavřené, ať GUI nezabírá půl obrazovky
         size.close()

@@ -91,7 +91,7 @@ onBeforeUnmount(() => bump?.revert())
           :style="{ '--x': `${p.x}px` }"
           aria-hidden="true"
           @animationend="removePop(p.id)"
-          >{{ p.bee ? '+1 🐝' : '+1' }}</span
+          >+1</span
         >
       </span>
       <span class="label">{{ label }}</span>
@@ -109,15 +109,17 @@ onBeforeUnmount(() => bump?.revert())
     </div>
 
     <p class="meta">
-      <template v-if="full">Kopec je celý rozkvetlý 🌼</template>
+      <template v-if="full">Kopec je celý rozkvetlý</template>
       <template v-else>{{ percent }} % z {{ format.format(total) }}</template>
     </p>
 
     <p class="bees">
-      <span class="bee-count" :class="{ none: bees.bees === 0 }">🐝 {{ bees.bees }}</span>
+      <span class="bee-count" :class="{ none: bees.bees === 0 }"
+        >{{ bees.bees }} {{ plural(bees.bees, 'včelka', 'včelky', 'včelek') }}</span
+      >
       <span v-if="beeLine" class="bee-line">· {{ beeLine }}</span>
       <span v-else-if="showBreed" class="breed" :title="`Další včelka: ${Math.round(bees.breed * 100)} %`">
-        · 💕
+        · další včelka
         <span class="breed-bar"><span class="breed-fill" :style="{ transform: `scaleX(${bees.breed})` }" /></span>
       </span>
     </p>

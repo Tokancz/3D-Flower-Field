@@ -312,8 +312,8 @@ class Bee {
             this.facing += THREE.MathUtils.clamp(wanted - this.facing, -step, step)
         }
         // Šířka = |facing| → při otáčení se zúží na nulu a zase roztáhne
-        // appear: z obláčku se „nafoukne“ s lehkým přestřelením (back out)
-        const a = this.appear - 1
+        // appear: z mraku se „nafoukne“ s lehkým přestřelením (back out)
+        const a = Math.max(this.appear, 0) - 1
         const pop = 1 + 2.70158 * a * a * a + 1.70158 * a * a
         const size = S.size * Math.max(pop, 0.001)
         this.sprite.scale.set(Math.max(Math.abs(this.facing), 0.02) * size, size, 1)
@@ -452,7 +452,7 @@ export class Bees {
     private bees: Bee[] = []
     private baseMaterial: THREE.SpriteMaterial
     private pollen: Pollen
-    private effects = new Effects()
+    private effects: Effects
     private background: THREE.Color
     // Experience sem dá, co se má stát, když pyl dopadne (zasadit kytku + uložit)
     onPollinate: (rank: number) => void = () => {}
@@ -482,6 +482,7 @@ export class Bees {
         })
 
         this.background = background
+        this.effects = new Effects(loadingManager) // mrak se načítá s ostatními texturami
         this.pollen = new Pollen((rank) => this.onPollinate(rank))
         this.group.add(this.pollen.group, this.effects.group)
 
@@ -520,14 +521,15 @@ export class Bees {
         return bee
     }
 
-    // Nová včelka se zjeví z obláčku. Bez `at` = nad náhodnou zasazenou kytkou.
+    // Nová včelka se zjeví z mraku. Bez `at` = nad náhodnou zasazenou kytkou.
     spawn(at?: THREE.Vector3) {
         if (this.bees.length >= MAX_BEES) return false
         const point = at?.clone() ?? this.flowers.getBloomNear(_mid.set(0, 0, 0), new THREE.Vector3(), 3)
-        if (!at) point.y += 1.6
-        this.effects.puff(point)
+        if (!at) point.y += 2.2 // nad kytky, ať mrak nezakrývají
+        this.effects.cloud(point)
         const bee = this.addBee(point)
-        bee.appear = 0
+        // Záporné appear = zpoždění: včelka se „vylíhne“, až se mrak začne rozplývat (~0,5 s)
+        bee.appear = -0.8
         return true
     }
 
@@ -577,7 +579,8 @@ export class Bees {
         love.a.endMate()
         love.b.endMate()
         this.love = null
-        if (done && this.spawn(love.point)) this.onBirth()
+        // Mrak kousek nad místem rande → nezapadne do kytek
+        if (done && this.spawn(love.point.clone().setY(love.point.y + 0.5))) this.onBirth()
     }
 
     // Zavolá intro → včelky se objeví a začnou létat
@@ -612,8 +615,8 @@ export class Bees {
         folder.add(settings, 'seedChance', 0, 1, 0.01).name('šance sázet (AFK)')
         folder.add(settings, 'pollenFall', 0.2, 5, 0.1).name('pád pylu')
         folder.add(settings, 'loveTime', 0.3, 5, 0.1).name('rande (s)')
-        folder.add({ spawn: () => this.spawn() }, 'spawn').name('+ včelka (obláček)')
-        folder.add({ love: () => this.startLove() }, 'love').name('💕 rande')
+        folder.add({ spawn: () => this.spawn() }, 'spawn').name('+ včelka (mrak)')
+        folder.add({ love: () => this.startLove() }, 'love').name('rande')
 
         const scare = folder.addFolder('Polekání')
         scare.add(settings, 'scareRadius', 0.5, 6, 0.1).name('dosah myši')
