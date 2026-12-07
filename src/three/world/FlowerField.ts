@@ -417,6 +417,28 @@ export class FlowerField {
         return true
     }
 
+    // Zasadí najednou `count` kytek od středu ven (dopočet za nepřítomnost, debug).
+    // Růst se rozloží do `spread` sekund → vlna místo bliknutí. Vrátí, kolik se vešlo.
+    plantMany(count: number, spread = 0) {
+        let done = 0
+        for (; done < count; done++) {
+            const rank = this.findFree(this.cursor)
+            if (rank < 0) break
+            this.spot[rank] = PLANTED
+            this.plantedList[this.planted++] = rank
+            while (this.cursor < this.totalCount && this.spot[this.cursor] === PLANTED) this.cursor++
+            // Budoucí čas zasazení → shader ji nechá „čekat“ a pak vyroste
+            this.birth[this.rankMesh[rank]!]!.array[this.rankSlot[rank]!] =
+                this.time + (count > 1 ? (done / (count - 1)) * spread : 0)
+        }
+        // Hodně změn → poslat celé pole najednou (místo tisíců malých úseků)
+        for (const birth of this.birth) {
+            birth.clearUpdateRanges()
+            birth.needsUpdate = true
+        }
+        return done
+    }
+
     // První volné (ani zasazené, ani zamluvené) místo od `from`; -1 = žádné
     private findFree(from: number) {
         for (let rank = from; rank < this.totalCount; rank++) {

@@ -5,6 +5,12 @@ import { LineGeometry } from 'three/addons/lines/LineGeometry.js'
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js'
 import type { FlowerField } from './FlowerField'
 import { getHillHeight } from './Hill'
+import { Effects } from './Effects'
+
+import { RULES } from '../Game'
+
+// Víc včelek = víc trailů přepočítaných každý snímek → strop kvůli výkonu
+const MAX_BEES = RULES.maxBees
 
 // Sdílené nastavení všech včelek (GUI ho mění, včelky si ho čtou každý snímek)
 const settings = {
@@ -26,6 +32,8 @@ const settings = {
     // AFK sázení: po opylení včelka občas odnese pyl na volné místo a tam ho upustí
     seedChance: 0.25,    // šance (0–1), že po opylení poletí sázet
     pollenFall: 1.4,     // rychlost pádu zrnka (jednotky/s)
+    // Rozmnožování
+    loveTime: 1.8,       // jak dlouho (s) spolu krouží, než se objeví nová včelka
     // Trail
     trailLife: 2.5,      // jak dlouho (s) trail zůstává
     trailSpacing: 0.08,  // vzdálenost mezi body trailu
@@ -45,6 +53,8 @@ const _up = new THREE.Vector3(0, 1, 0)
 const _mouse = new THREE.Vector2()
 const _trailColor = new THREE.Color()
 const _mixed = new THREE.Color()
+const _mid = new THREE.Vector3()
+const _dir = new THREE.Vector3()
 
 type TrailPoint = { x: number; y: number; z: number; time: number; distance: number }
 
@@ -151,6 +161,11 @@ class Bee {
     private tilt = 0
     private panic = 0                      // 1 = právě se lekla, postupně klesá k 0
     private seedRank = -1                  // nese pyl na tohle místo (-1 = nenese)
+    private visit: 'flower' | 'seed' | 'mate' = 'flower' // proč se právě vznáší
+    // Rande s jinou včelkou: kam letí a jestli už tam je (řídí to Bees)
+    mate: { point: THREE.Vector3; arrived: boolean } | null = null
+    // 0 → 1: zjevení z obláčku (nafouknutí). Včelky z intra přiletí rovnou celé.
+    appear = 1
 
     // Trail = historie pozic. "distance" = ujetá vzdálenost v tom bodě (tachometr)
     private trailPoints: TrailPoint[] = []
@@ -162,6 +177,7 @@ class Bee {
         start: THREE.Vector3,
         private background: THREE.Color, // trail do ní bledne
         private pollen: Pollen,
+        private onPollinated: () => void,
     ) {
         this.pollenBall = new THREE.Sprite(pollen.material)
         this.pollenBall.scale.setScalar(0.1)
@@ -193,6 +209,8 @@ class Bee {
     update(time: number, delta: number, camera: THREE.Camera, mouse: THREE.Vector2, brush: number) {
         const S = settings
         const smooth = (rate: number) => 1 - Math.exp(-delta * rate)
+        this.appear = Math.min(1, this.appear + delta / 0.6)
+        if (this.mate) this.target.copy(this.mate.point)
 
         // Bod, kam míříme: nad květ. Dokud jsme daleko, letíme výš → oblouk přes kytky.
         _toTarget.copy(this.target).sub(this.position)
@@ -202,7 +220,7 @@ class Bee {
         // ── Polekání ──
         // Jen u květu (opyluje nebo přistává) a jen když už není v panice
         const atFlower = this.state === 'hover' || distance < 1.5
-        if (atFlower && this.panic < 0.3 && brush > S.scareSpeed) {
+        if (!this.mate && atFlower && this.panic < 0.3 && brush > S.scareSpeed) {
             const mouseToFlower = Math.hypot(this.target.x - mouse.x, this.target.z - mouse.y)
             if (mouseToFlower < S.scareRadius) this.scare(mouse)
         }
@@ -226,12 +244,19 @@ class Bee {
 
             if (distance < 0.3) {
                 this.state = 'hover'
-                if (this.seedRank >= 0) {
+                if (this.mate) {
+                    // Na randeti: čekat, dokud Bees neřekne konec
+                    this.mate.arrived = true
+                    this.visit = 'mate'
+                    this.hoverTimer = Infinity
+                } else if (this.seedRank >= 0) {
                     // Doletěla na volné místo → upustit pyl, chvilku počkat a letět dál
                     this.pollen.drop(this.position, this.seedRank)
                     this.seedRank = -1
+                    this.visit = 'seed'
                     this.hoverTimer = THREE.MathUtils.randFloat(0.6, 1.2)
                 } else {
+                    this.visit = 'flower'
                     this.hoverTimer = THREE.MathUtils.randFloat(S.hoverMin, S.hoverMax)
                 }
             }
@@ -247,6 +272,8 @@ class Bee {
 
             this.hoverTimer -= delta
             if (this.hoverTimer <= 0) {
+                // Dopylovala květ → Bees si to započítá (rozmnožování)
+                if (this.visit === 'flower') this.onPollinated()
                 // Po opylení občas odnést pyl na volné místo (AFK sázení)
                 if (Math.random() < S.seedChance) {
                     this.seedRank = this.flowers.reserveSeedSpot(this.position, this.target)
@@ -276,7 +303,11 @@ class Bee {
             this.facing += THREE.MathUtils.clamp(wanted - this.facing, -step, step)
         }
         // Šířka = |facing| → při otáčení se zúží na nulu a zase roztáhne
-        this.sprite.scale.set(Math.max(Math.abs(this.facing), 0.02) * S.size, S.size, 1)
+        // appear: z obláčku se „nafoukne“ s lehkým přestřelením (back out)
+        const a = this.appear - 1
+        const pop = 1 + 2.70158 * a * a * a + 1.70158 * a * a
+        const size = S.size * Math.max(pop, 0.001)
+        this.sprite.scale.set(Math.max(Math.abs(this.facing), 0.02) * size, size, 1)
         // Obrázek kouká doleva → když letí doprava (facing > 0), zrcadlit texturu.
         // Záporné scale.x u Spritu nefunguje (Three.js bere jen velikost), proto přes UV:
         // repeat -1 = čti obrázek pozpátku, offset 1 = začni od pravého okraje.
@@ -299,6 +330,23 @@ class Bee {
         }
 
         this.updateTrail(time)
+    }
+
+    // Může jít na rande? (nenese pyl, není polekaná, už je celá)
+    get available() {
+        return !this.mate && this.seedRank < 0 && this.panic < 0.3 && this.appear >= 1
+    }
+
+    get pos() {
+        return this.position
+    }
+
+    // Konec randeti → zpátky ke kytkám
+    endMate() {
+        this.mate = null
+        this.visit = 'mate'
+        this.state = 'hover'
+        this.hoverTimer = 0
     }
 
     private scare(mouse: THREE.Vector2) {
@@ -395,8 +443,17 @@ export class Bees {
     private bees: Bee[] = []
     private baseMaterial: THREE.SpriteMaterial
     private pollen: Pollen
+    private effects = new Effects()
+    private background: THREE.Color
     // Experience sem dá, co se má stát, když pyl dopadne (zasadit kytku + uložit)
     onPollinate: (rank: number) => void = () => {}
+    // Včelka dopylovala květ (počítá se pro rozmnožování)
+    onPollinated: () => void = () => {}
+    // Narodila se nová včelka (z randeti)
+    onBirth: () => void = () => {}
+
+    // Probíhající rande dvou včelek
+    private love: { a: Bee; b: Bee; point: THREE.Vector3; time: number; together: number; nextHeart: number } | null = null
 
     private shown = false
 
@@ -415,18 +472,92 @@ export class Bees {
             alphaTest: 0.5, // jako u kytek: průhledné pixely zahodit, ostré okraje
         })
 
+        this.background = background
         this.pollen = new Pollen((rank) => this.onPollinate(rank))
-        this.group.add(this.pollen.group)
+        this.group.add(this.pollen.group, this.effects.group)
 
+        // Uložené včelky: start vysoko za okrajem kopce → po show() přiletí "zvenku"
         const start = new THREE.Vector3()
-        for (let i = 0; i < count; i++) {
-            // Start vysoko za okrajem kopce → po show() včelky přiletí "zvenku"
+        for (let i = 0; i < Math.min(count, MAX_BEES); i++) {
             const angle = Math.random() * Math.PI * 2
             start.set(Math.cos(angle) * 22, THREE.MathUtils.randFloat(5, 9), Math.sin(angle) * 22)
-            const bee = new Bee(this.baseMaterial, flowers, start, background, this.pollen)
-            this.bees.push(bee)
-            this.group.add(bee.sprite, bee.trail, bee.pollenBall)
+            this.addBee(start)
         }
+    }
+
+    get count() {
+        return this.bees.length
+    }
+
+    get isLoving() {
+        return this.love !== null
+    }
+
+    private addBee(start: THREE.Vector3) {
+        const bee = new Bee(this.baseMaterial, this.flowers, start, this.background, this.pollen, () => this.onPollinated())
+        this.bees.push(bee)
+        this.group.add(bee.sprite, bee.trail, bee.pollenBall)
+        return bee
+    }
+
+    // Nová včelka se zjeví z obláčku. Bez `at` = nad náhodnou zasazenou kytkou.
+    spawn(at?: THREE.Vector3) {
+        if (this.bees.length >= MAX_BEES) return false
+        const point = at?.clone() ?? this.flowers.getBloomNear(_mid.set(0, 0, 0), new THREE.Vector3(), 3)
+        if (!at) point.y += 1.6
+        this.effects.puff(point)
+        const bee = this.addBee(point)
+        bee.appear = 0
+        return true
+    }
+
+    // Dvě volné včelky si dají rande. Vrátí false, když nejsou dvě volné (nebo už jedno běží).
+    startLove() {
+        if (this.love || this.bees.length >= MAX_BEES) return false
+        const free = this.bees.filter((b) => b.available)
+        if (free.length < 2) return false
+        const a = free.splice(Math.floor(Math.random() * free.length), 1)[0]!
+        // Partnera vybrat nejbližšího → nebudou letět přes celý kopec
+        free.sort((x, y) => x.pos.distanceTo(a.pos) - y.pos.distanceTo(a.pos))
+        const b = free[0]!
+
+        // Místo schůzky: nad zasazenou kytkou co nejblíž půli cesty mezi nimi
+        // (ne přímo v půlce – ta může být mimo zahradu, třeba když včelky zrovna přilétají)
+        _mid.addVectors(a.pos, b.pos).multiplyScalar(0.5)
+        const point = this.flowers.getBloomNear(_mid, new THREE.Vector3(), 0)
+        point.y += 0.9
+        // Každá z jedné strany → budou se k sobě „dívat“
+        _dir.subVectors(b.pos, a.pos).setY(0)
+        if (_dir.lengthSq() < 1e-6) _dir.set(1, 0, 0)
+        _dir.normalize().multiplyScalar(0.22)
+        a.mate = { point: point.clone().sub(_dir), arrived: false }
+        b.mate = { point: point.clone().add(_dir), arrived: false }
+        this.love = { a, b, point, time: 0, together: 0, nextHeart: 0 }
+        return true
+    }
+
+    private updateLove(delta: number) {
+        const love = this.love
+        if (!love) return
+        love.time += delta
+        const together = love.a.mate!.arrived && love.b.mate!.arrived
+        if (together) {
+            love.together += delta
+            love.nextHeart -= delta
+            if (love.nextHeart <= 0) {
+                this.effects.hearts(love.point, love.together < 0.1 ? 8 : 2)
+                love.nextHeart = 0.3
+            }
+        }
+
+        const done = love.together >= settings.loveTime
+        // Pojistka: kdyby se k sobě nedostaly (zaseklá včelka), vzdát to
+        if (!done && love.time < 15) return
+
+        love.a.endMate()
+        love.b.endMate()
+        this.love = null
+        if (done && this.spawn(love.point)) this.onBirth()
     }
 
     // Zavolá intro → včelky se objeví a začnou létat
@@ -442,7 +573,9 @@ export class Bees {
         // Kde myš hrabe – zjistit JEDNOU za snímek, ne pro každou včelku zvlášť
         const brush = this.flowers.getMouseBrush(_mouse)
         for (const bee of this.bees) bee.update(time, dt, camera, _mouse, brush)
+        this.updateLove(dt)
         this.pollen.update(time, dt)
+        this.effects.update(time, dt)
     }
 
     setupGui(gui: GUI) {
@@ -458,6 +591,9 @@ export class Bees {
 
         folder.add(settings, 'seedChance', 0, 1, 0.01).name('šance sázet (AFK)')
         folder.add(settings, 'pollenFall', 0.2, 5, 0.1).name('pád pylu')
+        folder.add(settings, 'loveTime', 0.3, 5, 0.1).name('rande (s)')
+        folder.add({ spawn: () => this.spawn() }, 'spawn').name('+ včelka (obláček)')
+        folder.add({ love: () => this.startLove() }, 'love').name('💕 rande')
 
         const scare = folder.addFolder('Polekání')
         scare.add(settings, 'scareRadius', 0.5, 6, 0.1).name('dosah myši')
@@ -478,6 +614,7 @@ export class Bees {
     dispose() {
         this.bees.forEach((b) => b.dispose())
         this.pollen.dispose()
+        this.effects.dispose()
         this.baseMaterial.map?.dispose()
         this.baseMaterial.alphaMap?.dispose()
         this.baseMaterial.dispose()

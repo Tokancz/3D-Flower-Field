@@ -8,27 +8,33 @@ import Stats from 'stats.js'
 import GUI from 'lil-gui'
 import type { Timeline } from 'animejs'
 import { createIntro } from './Intro'
+import { RULES, breedTarget, clearGame, loadGame, nextBeeAt, saveGame, simulateAway, type GameState } from './Game'
 
 CameraControls.install({ THREE })
 
-// Kam se ukládá postup hry (přežije zavření prohlížeče)
-const SAVE_KEY = 'flower-oasis:planted'
+export type PlantSource = 'click' | 'bee' | 'other'
 
-function loadPlanted() {
-    try {
-        return Number(localStorage.getItem(SAVE_KEY)) || 1
-    } catch {
-        return 1
-    }
+// Stav včelek pro UI
+export type BeeStatus = {
+    bees: number
+    nextBeeAt: number | null // první dvě včelky přiletí při tomhle počtu kytek
+    breed: number            // 0–1: jak blízko je další rande (od 2 včelek)
 }
 
-export type PlantSource = 'click' | 'bee' | 'other'
+// Hlášky pro hráče (texty skládá Vue, tady jen co se stalo)
+export type GameEvent =
+    | { type: 'away'; flowers: number; bees: number }
+    | { type: 'firstBee' }
+    | { type: 'secondBee' }
+    | { type: 'birth'; bees: number }
 
 export type ExperienceOptions = {
     onTitle?: () => void
     onReady?: () => void                                   // intro skončilo → hra běží
     // source: kdo kytku zasadil → UI ukáže „+1“ jinak pro klik a pro včelku
     onPlantedChange?: (planted: number, total: number, source: PlantSource) => void
+    onBeesChange?: (status: BeeStatus) => void
+    onEvent?: (event: GameEvent) => void
 }
 
 export class Experience {
@@ -55,6 +61,10 @@ export class Experience {
     private intro: Timeline
     private introStarted = false // textury načtené, intro běží
     private introPlaying = true
+    private game: GameState = loadGame()
+    private loadedAt = Date.now() // intro se do nepřítomnosti nepočítá → dopočet jen do načtení
+    private hiddenAt = 0          // kdy se záložka schovala (rAF pak neběží → včelky stojí)
+    private lastAutosave = 0
     // Klik vs. tažení: kde a kdy bylo tlačítko stisknuté
     private pressX = 0
     private pressY = 0
@@ -105,16 +115,25 @@ export class Experience {
         this.flowerField = new FlowerField(15000, fog, loadingManager)
         this.scene.add(this.flowerField.group)
         // Uložený postup (nebo 1 kytka na vršku při prvním spuštění)
-        this.flowerField.setPlanted(loadPlanted())
+        this.flowerField.setPlanted(this.game.planted)
         this.emitPlanted('other')
 
-        // Včelky potřebují kytky (kam létat) a pozadí (do čeho bledne trail)
-        this.bees = new Bees(10, this.flowerField, bg, loadingManager)
+        // Včelky potřebují kytky (kam létat) a pozadí (do čeho bledne trail).
+        // Na začátku žádná – přibývají s kytkami a pak se množí.
+        this.bees = new Bees(this.game.bees, this.flowerField, bg, loadingManager)
         this.scene.add(this.bees.group)
         // Pyl od včelky dopadl na zem → tam vyroste kytka (AFK sázení)
         this.bees.onPollinate = (rank) => {
             if (this.flowerField.plantRank(rank)) this.save('bee')
         }
+        this.bees.onPollinated = this.onPollinated
+        this.bees.onBirth = () => {
+            this.game.pollinations = 0
+            this.save()
+            this.emitBees()
+            this.options.onEvent?.({ type: 'birth', bees: this.bees.count })
+        }
+        this.emitBees()
 
         this.dust = new Dust(600, fog)
         this.scene.add(this.dust.points)
@@ -127,7 +146,8 @@ export class Experience {
             const game = this.gui.addFolder('Hra')
             game.add({ plant100: () => this.plantMany(100) }, 'plant100').name('+100 kytek')
             game.add({ plant1000: () => this.plantMany(1000) }, 'plant1000').name('+1000 kytek')
-            game.add({ reset: () => this.setPlanted(1) }, 'reset').name('reset postupu')
+            game.add({ away: () => this.catchUp(3600) }, 'away').name('⏩ dopočet 1 h')
+            game.add({ reset: () => this.resetGame() }, 'reset').name('reset hry (reload)')
             this.gui.add(fog, 'near', 0, 100, 1).name('mlha od')
             this.gui.add(fog, 'far', 0, 150, 1).name('mlha do')
         }
@@ -146,9 +166,13 @@ export class Experience {
                 this.options.onTitle?.()
                 this.flowerField.enterGame()
                 this.flowerField.growth = 0
+                if (!this.introPlaying) return // onComplete jen jednou
                 this.introPlaying = false
                 this.controls.enabled = true
                 this.options.onReady?.()
+                // Hra běží: dopočítat, co se dělo, když byla zavřená, a pustit první včelky
+                this.catchUp((this.loadedAt - this.game.lastSeen) / 1000)
+                this.checkBeeArrivals()
             },
         })
 
@@ -163,6 +187,8 @@ export class Experience {
         this.renderer.domElement.addEventListener('pointermove', this.onPointerMove)
         this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeave)
         this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
+        document.addEventListener('visibilitychange', this.onVisibilityChange)
+        window.addEventListener('pagehide', this.onPageHide)
         this.renderer.domElement.addEventListener('pointerup', this.onPointerUp)
 
         // Render loop
@@ -209,22 +235,91 @@ export class Experience {
     }
 
     private plantMany(count: number) {
-        for (let i = 0; i < count; i++) this.flowerField.plant()
+        this.flowerField.plantMany(count, 1.5)
         this.save()
     }
 
-    private setPlanted(count: number) {
-        this.flowerField.setPlanted(count)
-        this.save()
+    private resetGame() {
+        clearGame()
+        window.removeEventListener('pagehide', this.onPageHide) // jinak by se při reloadu znovu uložilo
+        location.reload()
     }
 
     private save(source: PlantSource = 'other') {
-        try {
-            localStorage.setItem(SAVE_KEY, String(this.flowerField.planted))
-        } catch {
-            // Soukromý režim / zakázané úložiště → hraje se dál, jen bez uložení
-        }
+        this.game.planted = this.flowerField.planted
+        this.game.bees = this.bees.count
+        saveGame(this.game)
+        this.lastAutosave = performance.now()
         this.emitPlanted(source)
+        this.checkBeeArrivals() // (volá save() jen když přiletí včelka → rekurze skončí)
+    }
+
+    // ── Včelky ──
+
+    // První dvě včelky přiletí samy, až je dost kytek (z obláčku)
+    private checkBeeArrivals() {
+        if (this.introPlaying) return
+        const at = nextBeeAt(this.game, this.bees.count)
+        if (at === null || this.flowerField.planted < at) return
+        if (!this.bees.spawn()) return
+        this.options.onEvent?.({ type: this.bees.count === 1 ? 'firstBee' : 'secondBee' })
+        this.save()
+        this.emitBees()
+    }
+
+    // Včelka dopylovala květ → po dost opyleních si dvě dají rande a přibude včelka
+    private onPollinated = () => {
+        const bees = this.bees.count
+        if (bees >= RULES.maxBees) return // plný úl
+        this.game.pollinations++
+        if (bees >= 2 && bees < RULES.maxBees && this.game.pollinations >= breedTarget(bees)) {
+            this.bees.startLove() // když teď nejsou dvě volné, zkusí se to při dalším opylení
+        }
+        this.emitBees()
+    }
+
+    private emitBees() {
+        const bees = this.bees.count
+        this.options.onBeesChange?.({
+            bees,
+            nextBeeAt: nextBeeAt(this.game, bees),
+            breed: bees >= 2 && bees < RULES.maxBees ? Math.min(1, this.game.pollinations / breedTarget(bees)) : 0,
+        })
+    }
+
+    // ── Dopočet za nepřítomnost ──
+
+    private catchUp(seconds: number) {
+        if (seconds < RULES.minAwaySeconds) return
+        const result = simulateAway(this.game, this.bees.count, this.flowerField.total, seconds)
+        // Nové kytky vyrostou vlnou od středu ven (čím víc, tím delší vlna, max 4 s)
+        const flowers = this.flowerField.plantMany(result.flowers, Math.min(4, 0.5 + result.flowers * 0.01))
+        for (let i = 0; i < result.bees; i++) this.bees.spawn()
+        this.game.pollinations = result.pollinations
+        this.save()
+        this.emitBees()
+        if (flowers > 0 || result.bees > 0) {
+            this.options.onEvent?.({ type: 'away', flowers, bees: result.bees })
+        }
+    }
+
+    // Záložka schovaná → prohlížeč zastaví vykreslování, včelky stojí.
+    // Po návratu dopočítat, co by stihly.
+    private onVisibilityChange = () => {
+        // Během intra neukládat – přepsal by se čas, od kterého se dopočítává po načtení
+        if (this.introPlaying) return
+        if (document.hidden) {
+            this.hiddenAt = Date.now()
+            this.save()
+        } else if (this.hiddenAt) {
+            this.catchUp((Date.now() - this.hiddenAt) / 1000)
+            this.hiddenAt = 0
+        }
+    }
+
+    // Zavírání stránky → uložit čas, od kdy se má dopočítávat
+    private onPageHide = () => {
+        if (!this.introPlaying) this.save()
     }
 
     private emitPlanted(source: PlantSource) {
@@ -269,6 +364,9 @@ export class Experience {
 
         this.controls.update(delta)
 
+        // Pojistka: uložit čas každých 10 s (kdyby prohlížeč spadl a pagehide nepřišel)
+        if (!this.introPlaying && performance.now() - this.lastAutosave > 10000) this.save()
+
         let hit: THREE.Vector3 | null = null
         if (this.pointerInside) {
         this.raycaster.setFromCamera(this.pointer, this.camera)
@@ -301,6 +399,8 @@ export class Experience {
         this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove)
         this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeave)
         this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
+        document.removeEventListener('visibilitychange', this.onVisibilityChange)
+        window.removeEventListener('pagehide', this.onPageHide)
         this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp)
         this.intro.cancel()
 

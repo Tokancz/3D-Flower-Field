@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch, useTemplateRef, onBeforeUnmount } from 'vue'
 import { animate, type JSAnimation } from 'animejs'
-import type { PlantSource } from '@/three/Experience'
+import type { BeeStatus, PlantSource } from '@/three/Experience'
+import { plural } from '@/utils/plural'
 
 // Počítadlo kytek: kolik mám, kolik se vejde na kopec, a ukazatel postupu
 const props = defineProps<{
@@ -9,7 +10,20 @@ const props = defineProps<{
   planted: number
   total: number
   source: PlantSource // kdo zasadil poslední kytku
+  bees: BeeStatus
 }>()
+
+// Řádek o včelkách: kdy přiletí další / jak blízko je další rande
+const beeLine = computed(() => {
+  const { bees, nextBeeAt } = props.bees
+  if (nextBeeAt !== null) {
+    const left = Math.max(0, nextBeeAt - props.planted)
+    const which = bees === 0 ? 'první' : 'další'
+    return `${which} včelka přiletí za ${format.format(left)} ${plural(left, 'kytku', 'kytky', 'kytek')}`
+  }
+  return null
+})
+const showBreed = computed(() => props.bees.nextBeeAt === null && props.bees.bees >= 2)
 
 const format = new Intl.NumberFormat('cs-CZ')
 
@@ -99,6 +113,15 @@ onBeforeUnmount(() => bump?.revert())
       <template v-else>{{ percent }} % z {{ format.format(total) }}</template>
     </p>
 
+    <p class="bees">
+      <span class="bee-count" :class="{ none: bees.bees === 0 }">🐝 {{ bees.bees }}</span>
+      <span v-if="beeLine" class="bee-line">· {{ beeLine }}</span>
+      <span v-else-if="showBreed" class="breed" :title="`Další včelka: ${Math.round(bees.breed * 100)} %`">
+        · 💕
+        <span class="breed-bar"><span class="breed-fill" :style="{ transform: `scaleX(${bees.breed})` }" /></span>
+      </span>
+    </p>
+
     <p class="hint" :class="{ hidden: hasPlanted || full }">Klikni a zasaď kytku</p>
   </section>
 </template>
@@ -173,6 +196,48 @@ onBeforeUnmount(() => bump?.revert())
   font-family: system-ui, sans-serif;
   font-size: 0.8rem;
   opacity: 0.6;
+}
+
+.bees {
+  margin-top: 0.35rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  font-family: system-ui, sans-serif;
+  font-size: 0.8rem;
+  color: #202020;
+  white-space: nowrap;
+}
+
+.bee-count.none {
+  opacity: 0.45;
+}
+
+.bee-line {
+  opacity: 0.6;
+}
+
+.breed {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.breed-bar {
+  width: 4rem;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(32, 32, 32, 0.1);
+  overflow: hidden;
+}
+
+.breed-fill {
+  display: block;
+  height: 100%;
+  background: #ff5c8a;
+  transform-origin: left;
+  transition: transform 0.4s ease;
 }
 
 .full .meta {
